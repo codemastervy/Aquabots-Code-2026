@@ -1,10 +1,10 @@
 /*
   AquaBots ROV - Arduino Mega receiver
-  Pairs with controller2bot.py (PS4 controller -> serial -> Mega)
+  Pairs with controller2bot.py or controller2botog.py (PS4 controller -> serial -> Mega)
 
   Serial protocol from Python: "<motorIndex>,<speed>\n"
-    motorIndex: 2-9 (see PYTHON_INDEX_TO_MODULE below)
-    speed:      0-255 (already scaled by MOTOR_SPEED in Python)
+    motorIndex: 2-9 (see indexMap below), or 0 = stop everything
+    speed:      0-255 (already scaled in Python). 0 stops only that direction.
 
   Wiring (BTS7960 logic pins):
     Motor 0 - Left Drive : RPWM=2  LPWM=3  R_EN=22 L_EN=23
@@ -35,6 +35,13 @@ struct IndexMap {
 
 IndexMap indexMap[10]; // sized for indices 0-9
 
+bool modulesEnabled = false;
+
+// The line being received. Longest valid one: "9,255".
+char lineBuffer[8];
+uint8_t lineLength = 0;
+bool lineTooLong = false;
+
 unsigned long lastCommandMs = 0;
 const unsigned long WATCHDOG_TIMEOUT_MS = 750; // disable all motors if no data this long
 
@@ -52,6 +59,7 @@ void buildIndexMap() {
 }
 
 void setAllEnabled(bool enabled) {
+  modulesEnabled = enabled;
   for (uint8_t i = 0; i < NUM_MODULES; i++) {
     digitalWrite(R_EN_PIN[i], enabled ? HIGH : LOW);
     digitalWrite(L_EN_PIN[i], enabled ? HIGH : LOW);
@@ -68,17 +76,56 @@ void stopAllMotors() {
 }
 
 void applyMotor(uint8_t module, bool forward, uint8_t speed) {
+  // A 0 stops this direction only. It must not cancel the other one: "forward 200" is
+  // often followed by "reverse 0".
+  if (speed > 0) {
+    // Never drive both directions at once: the other one goes off first.
+    if (forward) {
+      lpwmValue[module] = 0;
+      analogWrite(LPWM_PIN[module], 0);
+    } else {
+      rpwmValue[module] = 0;
+      analogWrite(RPWM_PIN[module], 0);
+    }
+  }
   if (forward) {
     rpwmValue[module] = speed;
-    lpwmValue[module] = 0; // never drive both directions at once
-    analogWrite(RPWM_PIN[module], rpwmValue[module]);
-    analogWrite(LPWM_PIN[module], 0);
+    analogWrite(RPWM_PIN[module], speed);
   } else {
     lpwmValue[module] = speed;
-    rpwmValue[module] = 0;
-    analogWrite(LPWM_PIN[module], lpwmValue[module]);
-    analogWrite(RPWM_PIN[module], 0);
+    analogWrite(LPWM_PIN[module], speed);
   }
+}
+
+// Reads up to maxDigits digits. Returns -1 if there is anything else.
+int readNumber(const char *text, uint8_t length, uint8_t maxDigits) {
+  if (length == 0 || length > maxDigits) return -1;
+  int value = 0;
+  for (uint8_t i = 0; i < length; i++) {
+    if (text[i] < '0' || text[i] > '9') return -1;
+    value = value * 10 + (text[i] - '0');
+  }
+  return value;
+}
+
+// One whole line without its line end. Anything that isn't exactly "index,speed" is ignored,
+// and doesn't count as a sign of life for the watchdog.
+void handleLine(const char *line, uint8_t length) {
+  uint8_t comma = 0;
+  while (comma < length && line[comma] != ',') comma++;
+  if (comma == length) return;
+
+  int idx = readNumber(line, comma, 1);
+  int speed = readNumber(line + comma + 1, length - comma - 1, 3);
+  if (idx < 0 || speed < 0 || speed > 255) return;
+
+  lastCommandMs = millis();
+  if (indexMap[idx].module == -1) {
+    stopAllMotors(); // indices 0 and 1: all-stop
+    return;
+  }
+  applyMotor(indexMap[idx].module, indexMap[idx].forward, (uint8_t)speed);
+  if (!modulesEnabled) setAllEnabled(true); // first valid command
 }
 
 void setup() {
@@ -99,27 +146,17 @@ void setup() {
 }
 
 void loop() {
-  // --- Read one "index,speed\n" line if available ---
-  if (Serial.available() > 0) {
-    String line = Serial.readStringUntil('\n');
-    line.trim();
-
-    int commaPos = line.indexOf(',');
-    if (commaPos > 0) {
-      int idx = line.substring(0, commaPos).toInt();
-      int speed = line.substring(commaPos + 1).toInt();
-      speed = constrain(speed, 0, 255);
-
-      if (idx >= 0 && idx <= 9) {
-        if (indexMap[idx].module == -1) {
-          // indices 0/1, or anything unmapped: treat as all-stop
-          stopAllMotors();
-        } else {
-          if (!digitalRead(R_EN_PIN[0])) setAllEnabled(true); // first valid command
-          applyMotor(indexMap[idx].module, indexMap[idx].forward, (uint8_t)speed);
-        }
-        lastCommandMs = millis();
-      }
+  // --- Take in what has arrived, without waiting for the rest of a line ---
+  // At most 64 characters a time, so a flood of data can't keep the watchdog from running.
+  for (uint8_t n = 0; n < 64 && Serial.available() > 0; n++) {
+    char c = Serial.read();
+    if (c == '\n') {
+      if (!lineTooLong) handleLine(lineBuffer, lineLength);
+      lineLength = 0;
+      lineTooLong = false;
+    } else if (c != '\r') {
+      if (lineLength < sizeof(lineBuffer)) lineBuffer[lineLength++] = c;
+      else lineTooLong = true;
     }
   }
 
